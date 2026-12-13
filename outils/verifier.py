@@ -8,7 +8,9 @@
 Contrôles :
   - aucune erreur JavaScript dans la page ;
   - buildDocument(published()) redonne exactement le fichier (index.html seulement) ;
-  - le test de positionnement tire 12 questions ;
+  - le test de positionnement tire 12 questions, aucune des repères (niveaux 11 et plus) ;
+  - la section des repères apparaît sur l'accueil ;
+  - une étape quittée à la question 3 se reprend à la question 3 après rechargement ;
   - chaque étape testée se fait jusqu'au bout, avec toutes les réponses justes ;
   - en ligne : l'icône et le manifest sont servis.
 """
@@ -75,11 +77,92 @@ def repondre(page, q):
     suivant(page)
 
 
+def repondre_au_hasard(page):
+    """Répond n'importe quoi à la question affichée (on ne connaît pas encore la question)."""
+    if page.locator("#mine").count():
+        page.fill("#mine", "Ceci est une réponse écrite pour le test automatique.")
+        page.click("#written")
+    elif page.locator("#pool").count():
+        while page.locator("#pool .opt").count():
+            page.locator("#pool .opt").first.click()
+        page.click("#check")
+    elif page.locator(".tk").count():
+        page.locator(".tk").first.click()
+        if page.locator("#check").count():
+            page.click("#check")
+    else:
+        page.locator(".opt").first.click()
+        if page.locator("#fopts .opt").count():
+            page.locator("#fopts .opt").first.click()
+
+
+def etat(page):
+    return page.evaluate("JSON.parse(localStorage.getItem('parcours-philo-v6') || '{}')")
+
+
+def test_positionnement(page, levels):
+    page.evaluate("window.__parcours.endPreview()")
+    page.click("#place")
+    if page.locator("#restart").count():
+        page.click("#restart")
+    tete = page.locator(".qhead .small").inner_text()
+    n = tete.split(" sur ")[-1]
+    print(f"  {'ok ' if n == '12' else 'ÉCHEC'} test de positionnement : {n} questions")
+    if n != "12":
+        ERREURS.append(f"test de positionnement : {n} questions au lieu de 12")
+    # Après une réponse, la progression enregistrée donne le niveau de chacune des questions tirées
+    repondre_au_hasard(page)
+    locs = etat(page).get("progress", {}).get("p", {}).get("locs")
+    if locs:
+        niveaux = sorted({l[0] for l in locs})
+        reperes = [l for l in locs if l[0] >= 11]
+        print(f"  {'ok ' if not reperes else 'ÉCHEC'} niveaux du test de positionnement : {niveaux}")
+        if reperes:
+            ERREURS.append(f"le test de positionnement contient {len(reperes)} question(s) des repères")
+    page.click("#quit")
+
+
+def test_reprise(page, levels, url):
+    """Quitter une étape à la question 3, recharger, reprendre : on doit repartir à la question 3."""
+    li = next((i for i, l in enumerate(levels) if l["n"] >= 11), 0)
+    lvl, si = levels[li], 0
+    st = lvl["steps"][si]
+    page.evaluate("window.__parcours.endPreview()")
+    page.click(f'button.lvl[data-lvl="{lvl["n"]}"]')
+    page.click(f'button.step[data-i="{si}"]')
+    if page.locator("#restart").count():
+        page.click("#restart")
+    if st.get("full"):
+        page.click("#read")
+    for q in st["questions"][:2]:
+        repondre(page, q)
+    tete = page.locator(".qhead .small").inner_text()
+    page.click("#quit")
+    page.reload(wait_until="load")
+    page.wait_for_selector("#app h1")
+    page.click(f'button.lvl[data-lvl="{lvl["n"]}"]')
+    page.click(f'button.step[data-i="{si}"]')
+    titre = page.locator("#app h2").first.inner_text() if page.locator("#app h2").count() else ""
+    ok_ecran = titre == "Tu avais commencé"
+    page.click("#resume")
+    apres = page.locator(".qhead .small").inner_text()
+    ok = ok_ecran and tete.startswith("3 sur") and apres == tete
+    print(f"  {'ok ' if ok else 'ÉCHEC'} reprise ({lvl['id']}/{st['id']}) : quitté à « {tete} », écran « {titre} », repris à « {apres} »")
+    if not ok:
+        ERREURS.append(f"reprise d'étape : quitté à « {tete} », écran « {titre} », repris à « {apres} »")
+    # On finit l'étape pour ne rien laisser en cours
+    k = int(apres.split(" sur ")[0]) - 1
+    for q in st["questions"][k:]:
+        repondre(page, q)
+
+
 def faire_etape(page, levels, li, si):
     lvl, st = levels[li], levels[li]["steps"][si]
     page.evaluate("window.__parcours.endPreview()")  # retour à l'accueil
     page.click(f'button.lvl[data-lvl="{lvl["n"]}"]')
     page.click(f'button.step[data-i="{si}"]')
+    if page.locator("#restart").count():
+        page.click("#restart")
     if st.get("full"):
         page.click("#read")
     for k, q in enumerate(st["questions"]):
@@ -131,16 +214,14 @@ def main():
                 .map(e => e.outerHTML)""")
             print("  balises du <head> :", *liens, sep="\n    ")
 
-        # Test de positionnement
-        page.click("#place")
-        tete = page.locator(".qhead .small").inner_text()
-        n = tete.split(" sur ")[-1]
-        print(f"  {'ok ' if n == '12' else 'ÉCHEC'} test de positionnement : {n} questions")
-        if n != "12":
-            ERREURS.append(f"test de positionnement : {n} questions au lieu de 12")
-
         levels = page.evaluate("window.__parcours.parse(window.__parcours.published())")
         print(f"  {len(levels)} niveaux, {sum(len(l['steps']) for l in levels)} étapes")
+        if any(l["n"] >= 11 for l in levels):
+            vu = "Les repères du programme" in page.locator("#app").inner_text()
+            print(f"  {'ok ' if vu else 'ÉCHEC'} section « Les repères du programme » sur l'accueil")
+            if not vu:
+                ERREURS.append("section des repères absente de l'accueil")
+        test_positionnement(page, levels)
         for li, lvl in enumerate(levels):
             etapes = range(len(lvl["steps"]))
             if une:  # l'étape qui a le plus de types de questions différents
@@ -151,6 +232,7 @@ def main():
                 except Exception as e:
                     ERREURS.append(f"étape {lvl['id']}/{lvl['steps'][si]['id']} : {e}")
                     print(f"  ÉCHEC niveau {lvl['n']} · {lvl['steps'][si]['id']} : {e}")
+        test_reprise(page, levels, url)
         # Progression bien enregistrée sous la bonne clé
         cle = page.evaluate("Object.keys(localStorage)")
         print(f"  clés localStorage : {cle}")
